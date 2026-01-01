@@ -1,0 +1,18 @@
+[package]
+name = "snapchat-memories"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tokio = { version = "1.48", features = ["full"] }
+html5ever = "0.35"
+anyhow = "1.0"
+markup5ever_rcdom = "0.35"
+url = "2.5"
+jiff = "0.2"
+futures = "0.3"
+indicatif = { version = "0.18.3", features = ["in_memory"] }
+tracing = "0.1.43"
+tracing-core = "0.1.35"
+tracing-indicatif = "0.3.14"
+tracing-subscriber = { version = "0.3.22" }
