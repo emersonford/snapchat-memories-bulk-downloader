@@ -1,4 +1,4 @@
-# Snapchat Memories Downloader
+# Snapchat Memories Bulk Downloader
 This is a very unpolished, rudimentary script that bulk downloads Snapchat memories from a Snapchat data export and tags with the appropriate datetime + GPS location.
 
 I don't plan to polish this or maintain this, so **USE AT YOUR RISK**.
@@ -19,7 +19,7 @@ If you wish to import the photos into Apple Photos, I recommend using [`osxphoto
 
 ## Usage
 1. Request an export of your memories here: https://accounts.snapchat.com/v2/download-my-data
-  * Select "Export your Memories" then click "Request Only Memories".
+    * Select "Export your Memories" then click "Request Only Memories".
 2. Wait for your export to complete, then download the file. Unzip the file.
 3. Clone this repository and `cd` into it.
 4. Run `cargo run --release -- PATH/TO/MEMORIES/FOLDER`.
