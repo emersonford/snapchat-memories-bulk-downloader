@@ -1,21 +1,25 @@
-use std::{
-    io::Cursor,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
+use std::{io::Cursor, io::Read, path::PathBuf};
 
 use anyhow::{Context, Result};
+use futures::{FutureExt, StreamExt};
 use html5ever::{parse_document, tendril::TendrilSink};
+use indicatif::ProgressStyle;
 use jiff::{Zoned, civil::DateTime, tz::TimeZone};
-use markup5ever_rcdom::{Node, NodeData, RcDom};
-use tracing::Span;
-use tracing::info_span;
-use tracing::instrument;
+use markup5ever_rcdom::{NodeData, RcDom};
+use tap::Tap;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+use tracing::{Instrument, Span, info_span};
+use tracing_core::LevelFilter;
 use tracing_indicatif::IndicatifLayer;
 use tracing_indicatif::span_ext::IndicatifSpanExt;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use url::Url;
+use zip::ZipArchive;
 
 #[derive(Debug)]
 struct Memory {
@@ -32,12 +36,14 @@ async fn main() -> Result<()> {
     let indicatif_layer = IndicatifLayer::new();
 
     tracing_subscriber::registry()
+        .with(LevelFilter::INFO)
         .with(tracing_subscriber::fmt::layer().with_writer(indicatif_layer.get_stderr_writer()))
         .with(indicatif_layer)
         .init();
 
-    let header_span = info_span!("header");
-    let Some(path) = std::env::args().nth(1).map(|p| PathBuf::from(p)) else {
+    let main_span = info_span!("main");
+
+    let Some(path) = std::env::args().nth(1).map(PathBuf::from) else {
         anyhow::bail!("need a path to snapchat memories folder");
     };
 
@@ -222,7 +228,335 @@ async fn main() -> Result<()> {
         });
     }
 
-    println!("{:?}", memories);
+    memories.truncate(10);
+
+    main_span.pb_set_style(&ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
+    main_span.pb_set_length(memories.len() as u64);
+
+    let client = reqwest::Client::new();
+
+    futures::stream::iter(memories)
+        .map(|memory| {
+            let client = client.clone();
+            let mut filepath = path.clone();
+
+            async move {
+                filepath.push("downloads");
+                filepath.push(format!("{}", memory.mid));
+
+                let mut final_filepath = filepath.clone();
+                final_filepath.pop();
+                final_filepath.push(format!(
+                    "snapchat-{}.{}",
+                    memory.mid,
+                    if memory.typ == "Image" { "jpg" } else { "mp4" }
+                ));
+
+                if !final_filepath.exists() {
+                    let Ok(resp) = client
+                        .get(memory.url.clone())
+                        .send()
+                        .instrument(info_span!("Downloading {}...", memory.mid))
+                        .await
+                        .inspect_err(|e| {
+                            tracing::error!("failed to download {}: {:?}", memory.mid, e)
+                        })
+                    else {
+                        return;
+                    };
+
+                    if let Err(e) = resp.error_for_status_ref() {
+                        tracing::error!("failed to download {}: {:?}", memory.mid, e);
+                        return;
+                    }
+
+                    let Some(downloaded_filetype_raw) = resp.headers().get("Content-Type") else {
+                        tracing::error!("unknown Content-Type for {}", memory.mid);
+                        return;
+                    };
+
+                    let Ok(downloaded_filetype) =
+                        downloaded_filetype_raw.to_str().inspect_err(|e| {
+                            tracing::error!("unknown Content-Type for {}: {:?}", memory.mid, e)
+                        })
+                    else {
+                        return;
+                    };
+
+                    if downloaded_filetype == "application/zip" {
+                        let Ok(full_body) = resp.bytes().await.inspect_err(|e| {
+                            tracing::error!("failed to get bytes for {}: {:?}", memory.mid, e)
+                        }) else {
+                            return;
+                        };
+                        let cursor = Cursor::new(full_body);
+
+                        let Ok(mut zip) = ZipArchive::new(cursor).inspect_err(|e| {
+                            tracing::error!("failed to unzip for {}: {:?}", memory.mid, e)
+                        }) else {
+                            return;
+                        };
+
+                        if let Err(e) = tokio::fs::create_dir(&filepath).await {
+                            tracing::error!("failed to create folder '{:?}': {:?}", filepath, e);
+                            return;
+                        }
+
+                        for i in 0..zip.len() {
+                            let mut zip_file = zip.by_index(i).unwrap();
+
+                            let mut zip_filepath = filepath.clone();
+                            zip_filepath.push(zip_file.name());
+
+                            let Ok(mut file) = File::create(&zip_filepath).await.inspect_err(|e| {
+                                tracing::error!("failed to create file {:?}: {:?}", zip_filepath, e)
+                            }) else {
+                                return;
+                            };
+
+                            let mut bytes = Vec::new();
+                            if let Err(e) = zip_file.read_to_end(&mut bytes) {
+                                tracing::error!("failed to get bytes for {}: {:?}", memory.mid, e);
+                                return;
+                            };
+
+                            if let Err(e) = file.write_all(&mut bytes).await {
+                                tracing::error!(
+                                    "failed to write chunk for {}: {:?}",
+                                    memory.mid,
+                                    e
+                                );
+                                return;
+                            }
+                        }
+
+                        let memory = &memory;
+                        let filepath = &filepath;
+                        let final_filepath = &final_filepath;
+                        async move {
+                            if memory.typ == "Image" {
+                                let mut main_image = filepath.clone();
+                                main_image.push(format!("{}-main.jpg", memory.mid));
+
+                                let mut overlay_image = filepath.clone();
+                                overlay_image.push(format!("{}-overlay.png", memory.mid));
+
+                                let Ok(identify_output) = Command::new("identify")
+                                    .arg("-format")
+                                    .arg("%wx%h")
+                                    .arg(&main_image)
+                                    .output()
+                                    .await
+                                    .inspect_err(|e| {
+                                        tracing::error!(
+                                            "failed to spawn `identify` for {}: {:?}",
+                                            memory.mid,
+                                            e
+                                        )
+                                    })
+                                else {
+                                    return;
+                                };
+
+                                if !identify_output.status.success() {
+                                    tracing::error!(
+                                        "failed to run `identify` for {}: {}",
+                                        memory.mid,
+                                        String::from_utf8_lossy(&identify_output.stderr)
+                                    );
+                                    return;
+                                }
+
+                                let dimensions = String::from_utf8_lossy(&identify_output.stdout)
+                                    .trim()
+                                    .to_string();
+
+                                let Ok(output) = Command::new("composite")
+                                    .arg("-resize")
+                                    .arg(dimensions)
+                                    .arg("-gravity")
+                                    .arg("NorthWest")
+                                    .arg(overlay_image)
+                                    .arg(main_image)
+                                    .arg(final_filepath)
+                                    .tap(|cmd| tracing::debug!("{:?}", cmd))
+                                    .output()
+                                    .await
+                                    .inspect_err(|e| {
+                                        tracing::error!(
+                                            "failed to spawn `composite` for {}: {:?}",
+                                            memory.mid,
+                                            e
+                                        )
+                                    })
+                                else {
+                                    return;
+                                };
+
+                                if !output.status.success() {
+                                    tracing::error!(
+                                        "failed to run `composite` for {}: {} / {}",
+                                        memory.mid,
+                                        String::from_utf8_lossy(&output.stderr),
+                                        String::from_utf8_lossy(&output.stdout),
+                                    );
+                                    return;
+                                }
+                            }
+
+                            if memory.typ == "Video" {
+                                let mut main_video = filepath.clone();
+                                main_video.push(format!("{}-main.mp4", memory.mid));
+
+                                let mut overlay_image = filepath.clone();
+                                overlay_image.push(format!("{}-overlay.png", memory.mid));
+
+                                let Ok(output) = Command::new("ffmpeg")
+                                    .arg("-i")
+                                    .arg(main_video)
+                                    .arg("-i")
+                                    .arg(overlay_image)
+                                    .arg("-filter_complex")
+                                    .arg("[1][0]scale2ref[2nd][ref];[ref][2nd] overlay=W-w:H-h")
+                                    .arg("-c:a")
+                                    .arg("copy")
+                                    .arg(final_filepath)
+                                    .tap(|cmd| tracing::debug!("{:?}", cmd))
+                                    .output()
+                                    .await
+                                    .inspect_err(|e| {
+                                        tracing::error!(
+                                            "failed to spawn `ffmpeg` for {}: {:?}",
+                                            memory.mid,
+                                            e
+                                        )
+                                    })
+                                else {
+                                    return;
+                                };
+
+                                if !output.status.success() {
+                                    tracing::error!(
+                                        "failed to run `ffmpeg` for {}: {} / {}",
+                                        memory.mid,
+                                        String::from_utf8_lossy(&output.stderr),
+                                        String::from_utf8_lossy(&output.stdout),
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        .instrument(info_span!("Processing...", memory.typ, memory.mid))
+                        .await
+                    } else {
+                        if !((downloaded_filetype == "video/mp4" && memory.typ == "Video")
+                            || (downloaded_filetype == "image/jpg" && memory.typ == "Image"))
+                        {
+                            tracing::error!(
+                                "mismatch filetype & memory type for {}: '{}' vs '{}'",
+                                memory.mid,
+                                downloaded_filetype,
+                                memory.typ
+                            );
+                        }
+
+                        let Ok(mut file) = File::create(&final_filepath).await.inspect_err(|e| {
+                            tracing::error!("failed to open file {:?}: {:?}", final_filepath, e)
+                        }) else {
+                            return;
+                        };
+
+                        let memory = &memory;
+                        async move {
+                            let mut stream = resp.bytes_stream();
+                            while let Some(chunk) = stream.next().await {
+                                let Ok(chunk) = chunk.inspect_err(|e| {
+                                    tracing::error!(
+                                        "failed to get chunk for {}: {:?}",
+                                        memory.mid,
+                                        e
+                                    )
+                                }) else {
+                                    return;
+                                };
+
+                                if let Err(e) = file.write_all(&chunk).await {
+                                    tracing::error!(
+                                        "failed to write chunk for {}: {:?}",
+                                        memory.mid,
+                                        e
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        .instrument(info_span!("Writing...", memory.mid))
+                        .await
+                    }
+                }
+
+                let Ok(output) = Command::new("exiftool")
+                    .arg(format!(
+                        "-DateTimeOriginal={}",
+                        memory.datetime.strftime("%Y:%m:%d %H:%M:%S")
+                    ))
+                    .arg(format!(
+                        "-OffsetTimeOriginal={}",
+                        memory.datetime.strftime("%:z")
+                    ))
+                    .arg(format!(
+                        "-GPSLatitude={}",
+                        memory.latitude.trim_start_matches('-')
+                    ))
+                    .arg(format!(
+                        "-GPSLatitudeRef={}",
+                        if memory.latitude.starts_with('-') {
+                            "S"
+                        } else {
+                            "N"
+                        }
+                    ))
+                    .arg(format!(
+                        "-GPSLongitude={}",
+                        memory.longitude.trim_start_matches('-')
+                    ))
+                    .arg(format!(
+                        "-GPSLongitudeRef={}",
+                        if memory.longitude.starts_with('-') {
+                            "W"
+                        } else {
+                            "E"
+                        }
+                    ))
+                    .arg("-overwrite_original")
+                    .arg(final_filepath)
+                    .tap(|cmd| tracing::debug!("{:?}", cmd))
+                    .output()
+                    .await
+                    .inspect_err(|e| {
+                        tracing::error!("failed to spawn `exiftool` for {}: {:?}", memory.mid, e)
+                    })
+                else {
+                    return;
+                };
+
+                if !output.status.success() {
+                    tracing::error!(
+                        "failed to run `exiftool` for {}: {} / {}",
+                        memory.mid,
+                        String::from_utf8_lossy(&output.stderr),
+                        String::from_utf8_lossy(&output.stdout),
+                    );
+                    return;
+                }
+            }
+            .then(|_| async move {
+                Span::current().pb_inc(1);
+            })
+        })
+        .buffer_unordered(5)
+        .collect::<Vec<_>>()
+        .await;
 
     Ok(())
 }

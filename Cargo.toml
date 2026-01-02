@@ -16,3 +16,6 @@ tracing = "0.1.43"
 tracing-core = "0.1.35"
 tracing-indicatif = "0.3.14"
 tracing-subscriber = { version = "0.3.22" }
+zip = "7.0"
+reqwest = { version = "0.12", features = ["json", "stream"] }
+tap = "1.0"
