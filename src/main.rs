@@ -268,6 +268,15 @@ async fn main() -> Result<()> {
 
     let client = reqwest::Client::new();
 
+    let mut downloads_folder = path.clone();
+    downloads_folder.push("downloads");
+
+    if !downloads_folder.exists() {
+        if let Err(e) = tokio::fs::create_dir(&downloads_folder).await {
+            anyhow::bail!("failed to create downloads folder: {:?}", e);
+        }
+    }
+
     futures::stream::iter(memories)
         .map(|memory| {
             let client = client.clone();
