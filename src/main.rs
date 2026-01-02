@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::{io::Cursor, io::Read, path::PathBuf};
 
 use anyhow::{Context, Result};
@@ -20,6 +21,7 @@ use url::Url;
 use zip::ZipArchive;
 
 const MAX_FILES: Option<usize> = None;
+const CONCURRENCY: usize = 50;
 
 const IGNORE_MIDS: &[&'static str] = &[
     // These are from Snapchat's recap thing.
@@ -256,11 +258,19 @@ async fn main() -> Result<()> {
         });
     }
 
+    memories.retain(|m| !IGNORE_MIDS.contains(&m.mid.as_str()));
+
+    // Ensure we only process each MID once.
+    let memories = memories
+        .into_iter()
+        .map(|m| (m.mid.clone(), m))
+        .collect::<HashMap<_, _>>()
+        .into_values()
+        .collect::<Vec<_>>();
+
     if let Some(max_files) = MAX_FILES {
         memories.truncate(max_files);
     }
-
-    memories.retain(|m| !IGNORE_MIDS.contains(&m.mid.as_str()));
 
     main_span.pb_set_style(&ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
     main_span.pb_set_length(memories.len() as u64);
@@ -298,7 +308,7 @@ async fn main() -> Result<()> {
                     let Ok(resp) = client
                         .get(memory.url.clone())
                         .send()
-                        .instrument(info_span!("Downloading {}...", memory.mid))
+                        .instrument(info_span!("Downloading", memory.mid))
                         .await
                         .inspect_err(|e| {
                             tracing::error!(
@@ -543,7 +553,7 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
-                        .instrument(info_span!("Processing...", memory.typ, memory.mid))
+                        .instrument(info_span!("Processing", memory.typ, memory.mid))
                         .await
                     } else {
                         if !((downloaded_filetype == "video/mp4" && memory.typ == "Video")
@@ -587,7 +597,7 @@ async fn main() -> Result<()> {
                                 }
                             }
                         }
-                        .instrument(info_span!("Writing...", memory.mid))
+                        .instrument(info_span!("Writing", memory.mid))
                         .await
                     }
                 }
@@ -630,7 +640,7 @@ async fn main() -> Result<()> {
                 Span::current().pb_inc(1);
             })
         })
-        .buffer_unordered(10)
+        .buffer_unordered(CONCURRENCY)
         .collect::<Vec<_>>()
         .await;
 
