@@ -258,6 +258,10 @@ async fn main() -> Result<()> {
         });
     }
 
+    if let Some(max_files) = MAX_FILES {
+        memories.truncate(max_files);
+    }
+
     memories.retain(|m| !IGNORE_MIDS.contains(&m.mid.as_str()));
 
     // Ensure we only process each MID once.
@@ -267,10 +271,6 @@ async fn main() -> Result<()> {
         .collect::<HashMap<_, _>>()
         .into_values()
         .collect::<Vec<_>>();
-
-    if let Some(max_files) = MAX_FILES {
-        memories.truncate(max_files);
-    }
 
     main_span.pb_set_style(&ProgressStyle::with_template("{wide_bar} {pos}/{len} {msg}").unwrap());
     main_span.pb_set_length(memories.len() as u64);
